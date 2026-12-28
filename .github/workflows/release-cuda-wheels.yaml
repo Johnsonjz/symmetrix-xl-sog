@@ -1,0 +1,311 @@
+# CUDA wheel release pipeline.
+#
+# Qualify intended targets locally on matching hardware before dispatching this
+# workflow. GitHub-hosted jobs build every supported CUDA/CPython combination
+# and publish each architecture-specific project through Trusted Publishing;
+# they do not perform GPU runtime qualification.
+name: Release CUDA wheels
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_testpypi:
+        description: Publish all CUDA variants to TestPyPI
+        required: true
+        default: false
+        type: boolean
+      publish_pypi:
+        description: Publish all CUDA variants to PyPI
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-cuda-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-metadata:
+    name: Verify release metadata and publication ref
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/release-metadata
+        with:
+          publish_pypi: ${{ inputs.publish_pypi }}
+          publish_testpypi: ${{ inputs.publish_testpypi }}
+
+  canonical-model-inputs:
+    name: Export verified canonical model JSON
+    needs: release-metadata
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pinned torch export toolchain
+        run: |
+          python -m pip install --disable-pip-version-check \
+            --index-url https://download.pytorch.org/whl/cpu torch==2.15.0+cpu
+          python -m pip install --disable-pip-version-check \
+            mace-torch==0.3.16 e3nn==0.4.4 numpy==2.5.5 scipy==1.18.1
+      - name: Export canonical model JSON and verify manifest pins
+        env:
+          SYMMETRIX_CANONICAL_CHECKPOINT_ROOT: ${{ runner.temp }}/canonical-checkpoints
+        run: |
+          python tools/export_canonical_model_inputs.py \
+            --output canonical-model-json
+      - name: Upload canonical model input artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: canonical-model-json
+          path: canonical-model-json
+          if-no-files-found: error
+
+  build:
+    name: Build CUDA ${{ matrix.cuda_major }} ${{ matrix.target }}
+    needs: [release-metadata, canonical-model-inputs]
+    runs-on: ubuntu-latest
+    # Recorded CUDA release builds run 150-240 minutes per ABI/target.
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        cuda_major: ["12", "13"]
+        target: [sm70, sm80, sm86, sm89, sm90, sm100, sm120]
+        exclude:
+          - cuda_major: "13"
+            target: sm70
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Download canonical model JSON
+        uses: actions/download-artifact@v4
+        with:
+          name: canonical-model-json
+          path: canonical-model-json
+
+      # ubuntu-latest may not ship a python3.12 binary (the 26.04 image
+      # moved past it); provision the exact interpreter the wheel check
+      # installs the cp312 wheel with.
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Verify canonical model inputs before the build arm
+        run: |
+          python tools/_symmetrix_build/prebuilt_operator_artifacts.py \
+            model-inputs \
+            --manifest symmetrix/source/symmetrix/foundation_operator_manifest.json \
+            --canonical-json-root canonical-model-json \
+            --backend cuda \
+            --target ${{ matrix.target }} \
+            --precision float32 \
+            --precision float64 \
+            --output canonical-model-inputs.json
+
+      - name: Build and repair in the manylinux CUDA container
+        env:
+          CUDA_MAJOR: ${{ matrix.cuda_major }}
+          CUDA_TARGET: ${{ matrix.target }}
+          PYTHON_ABIS: cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314
+          WHEEL_DIR: wheelhouse/cuda${{ matrix.cuda_major }}-${{ matrix.target }}
+          JOBS: "4"
+          MH0_AOT_MODEL: ${{ matrix.cuda_major == '13' && matrix.target == 'sm120' && 'canonical-model-json/mace-mpa-0-medium.json' || '' }}
+        run: tools/build_cuda_manylinux_wheels.sh
+
+      - name: Collect and verify the CPython wheel matrix
+        env:
+          CUDA_MAJOR: ${{ matrix.cuda_major }}
+          CUDA_TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p wheelhouse/release
+          find "wheelhouse/cuda${CUDA_MAJOR}-${CUDA_TARGET}" \
+            -type f -name '*.whl' -exec cp -t wheelhouse/release {} +
+          ls -lh wheelhouse/release
+          test "$(find wheelhouse/release -maxdepth 1 -type f -name '*.whl' | wc -l)" -eq 5
+
+      - name: Audit repaired CUDA wheels and platform policy
+        env:
+          CUDA_MAJOR: ${{ matrix.cuda_major }}
+          CUDA_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check auditwheel
+          audit_args=()
+          if [[ "$CUDA_MAJOR:$CUDA_TARGET" == 13:sm120 ]]; then
+            audit_args=(--prebuilt-mode full --require-mh0-aot)
+          fi
+          mkdir -p release-manifest
+          for wheel in wheelhouse/release/*.whl; do
+            python tools/audit_cuda_release_wheel.py "$wheel" \
+              --cuda-major "$CUDA_MAJOR" --target "$CUDA_TARGET" \
+              "${audit_args[@]}" --foundation-manifest \
+              "$GITHUB_WORKSPACE/symmetrix/source/symmetrix/foundation_operator_manifest.json" \
+              | tee "$RUNNER_TEMP/cuda-audit.json"
+            if [[ "$CUDA_MAJOR:$CUDA_TARGET" == 13:sm120 ]]; then
+              abi=$(basename "$wheel" | cut -d- -f3,4)
+              cmp "$RUNNER_TEMP/cuda-audit.json" "wheelhouse/cuda13-sm120/$abi/mh0-inventory.json"
+              cp "$RUNNER_TEMP/cuda-audit.json" "release-manifest/$abi-mh0-inventory.json"
+            fi
+            auditwheel show "$wheel" | tee "${wheel%.whl}.auditwheel.txt"
+            grep -q 'manylinux_2_28' "${wheel%.whl}.auditwheel.txt"
+          done
+
+      - name: Install each CUDA wheel without dependencies
+        env:
+          CUDA_MAJOR: ${{ matrix.cuda_major }}
+          CUDA_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          python3.12 -m venv "$RUNNER_TEMP/cuda-wheelcheck"
+          "$RUNNER_TEMP/cuda-wheelcheck/bin/pip" install --no-deps wheelhouse/release/*-cp312-cp312-*.whl
+          "$RUNNER_TEMP/cuda-wheelcheck/bin/python" - <<'PY'
+          import importlib.metadata as metadata
+          import json
+          import os
+          from pathlib import Path
+
+          dist_name = f"symmetrix-xl-cuda{os.environ['CUDA_MAJOR']}-{os.environ['CUDA_TARGET']}"
+          dist = metadata.distribution(dist_name)
+          selector = f"cuda{os.environ['CUDA_MAJOR']}-{os.environ['CUDA_TARGET']}"
+          points = [p for p in dist.entry_points if p.group == "symmetrix.backends"]
+          assert [(p.name, p.value) for p in points] == [
+              (selector, f"symmetrix_backend_{selector.replace('-', '_')}"),
+          ], points
+          package = Path(dist.locate_file(f"symmetrix_backend_{selector.replace('-', '_')}"))
+          descriptor = json.loads((package / "backend.json").read_text())
+          assert descriptor["selector"] == selector, descriptor
+          native = list(package.glob(f"_native_{selector.replace('-', '_')}*.so"))
+          assert len(native) == 1, native
+          assert (package / "_operator_artifacts/catalog.json").exists()
+          print("CUDA wheel metadata/import contract OK", dist_name)
+          PY
+
+      - name: Compute wheel SHA256 manifest
+        run: |
+          mkdir -p release-manifest
+          (cd wheelhouse/release && sha256sum *.whl) > release-manifest/SHA256SUMS
+          cp wheelhouse/release/*.auditwheel.txt release-manifest/
+          cat release-manifest/SHA256SUMS
+
+      - name: Upload wheel and audit manifest artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuda${{ matrix.cuda_major }}-${{ matrix.target }}
+          path: wheelhouse/release/*.whl
+          if-no-files-found: error
+
+      - name: Upload CUDA wheel audit artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuda${{ matrix.cuda_major }}-${{ matrix.target }}-audit
+          path: release-manifest
+          if-no-files-found: error
+
+
+  publish-testpypi:
+    name: Publish CUDA ${{ matrix.cuda_major }} ${{ matrix.target }} to TestPyPI
+    if: inputs.publish_testpypi
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        cuda_major: ["12", "13"]
+        target: [sm70, sm80, sm86, sm89, sm90, sm100, sm120]
+        exclude:
+          - cuda_major: "13"
+            target: sm70
+    environment:
+      name: testpypi-cuda${{ matrix.cuda_major }}-${{ matrix.target }}
+      url: https://test.pypi.org/p/symmetrix-xl-cuda${{ matrix.cuda_major }}-${{ matrix.target }}
+    permissions:
+      id-token: write
+    steps:
+      - name: Download all repaired wheels
+        uses: actions/download-artifact@v4
+        with:
+          name: cuda${{ matrix.cuda_major }}-${{ matrix.target }}
+          path: wheelhouse
+
+      - name: Download CUDA wheel audit artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: cuda${{ matrix.cuda_major }}-${{ matrix.target }}-audit
+          path: audit
+
+      - name: Verify wheel SHA256 manifest
+        run: |
+          manifest=audit/SHA256SUMS
+          test -f "$manifest"
+          while read -r checksum name; do
+            printf '%s  wheelhouse/%s\n' "$checksum" "$name" | sha256sum -c -
+          done < "$manifest"
+
+      - name: Publish to TestPyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: wheelhouse
+          repository-url: https://test.pypi.org/legacy/
+          attestations: true
+          skip-existing: true
+
+  publish-pypi:
+    name: Publish CUDA ${{ matrix.cuda_major }} ${{ matrix.target }} to PyPI
+    if: inputs.publish_pypi
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        cuda_major: ["12", "13"]
+        target: [sm70, sm80, sm86, sm89, sm90, sm100, sm120]
+        exclude:
+          - cuda_major: "13"
+            target: sm70
+    environment:
+      name: pypi-cuda${{ matrix.cuda_major }}-${{ matrix.target }}
+      url: https://pypi.org/p/symmetrix-xl-cuda${{ matrix.cuda_major }}-${{ matrix.target }}
+    permissions:
+      id-token: write
+    steps:
+      - name: Download all repaired wheels
+        uses: actions/download-artifact@v4
+        with:
+          name: cuda${{ matrix.cuda_major }}-${{ matrix.target }}
+          path: wheelhouse
+
+      - name: Download CUDA wheel audit artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: cuda${{ matrix.cuda_major }}-${{ matrix.target }}-audit
+          path: audit
+
+      - name: Verify wheel SHA256 manifest
+        run: |
+          manifest=audit/SHA256SUMS
+          test -f "$manifest"
+          while read -r checksum name; do
+            printf '%s  wheelhouse/%s\n' "$checksum" "$name" | sha256sum -c -
+          done < "$manifest"
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: wheelhouse
+          attestations: true
+          skip-existing: true
